@@ -1,0 +1,108 @@
+name: Publish Tsukuyomi to Cloudflare
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cloudflare-tsukuyomi-production
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: cloudflare-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 8006f8effe9899a92ec58c7b383bd24c
+      PAGES_PROJECT: tsukuyomi-test
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - name: Identify the published frontend revision
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --filter=blob:none --no-checkout https://github.com/Lfaraon/Lfaraon.github.io.git upstream
+          tree=$(git -C upstream rev-parse HEAD:tsukuyomi-preprod)
+          release=$(printf '%s\nrecipe-v1\n' "$tree" | sha1sum | cut -d ' ' -f 1)
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+      - name: Check the installed release and production branch
+        id: cloud
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SOURCE_RELEASE: ${{ steps.source.outputs.release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?Missing deployment secret}"
+          current=$(curl --silent --show-error --fail --max-time 20 \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT")
+          branch=$(jq -er 'select(.success == true) | .result.production_branch | select(test("^[A-Za-z0-9._/-]+$"))' <<< "$current")
+          production=$(jq -r '.result.canonical_deployment.deployment_trigger.metadata.commit_hash // ""' <<< "$current")
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          if [[ "$production" == "$SOURCE_RELEASE" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo 'This frontend revision is already deployed.'
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare and validate static assets
+        if: steps.cloud.outputs.changed == 'true'
+        env:
+          SOURCE_RELEASE: ${{ steps.source.outputs.release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C upstream sparse-checkout init --cone
+          git -C upstream sparse-checkout set tsukuyomi-preprod
+          git -C upstream checkout --quiet
+          mkdir dist
+          cp -a upstream/tsukuyomi-preprod dist/
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root = Path("dist")
+          app = root / "tsukuyomi-preprod"
+          allowed = {".html", ".js", ".json", ".css", ".svg", ".png", ".webp", ".jpg", ".jpeg", ".ico", ".woff", ".woff2"}
+          for file in app.rglob("*"):
+              if file.is_symlink() or any(part.startswith(".") for part in file.relative_to(app).parts):
+                  raise SystemExit(f"Refusing unexpected path: {file}")
+              if file.is_file() and (file.suffix.lower() not in allowed or file.stat().st_size > 25 * 1024 * 1024):
+                  raise SystemExit(f"Refusing unexpected asset: {file}")
+          entry = re.search(r'src="/tsukuyomi-preprod/([^"?]+)', (app / "index.html").read_text())
+          if not entry or not (app / entry.group(1)).is_file():
+              raise SystemExit("Frontend entry bundle missing")
+          if not (app / "ps-auto-client" / "index.html").is_file():
+              raise SystemExit("Dashboard entry page missing")
+          (root / "index.html").write_text('<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Tsukuyomi</title><script>location.replace("./tsukuyomi-preprod/" + location.search + location.hash)</script></head><body><a href="./tsukuyomi-preprod/">Ouvrir Tsukuyomi</a></body></html>')
+          (root / "_headers").write_text("/*\n  X-Tsukuyomi-Hosting: Cloudflare-Pages\n\nhttps://tsukuyomi-test-5xg.pages.dev/*\n  X-Robots-Tag: noindex, nofollow\n\nhttps://:deployment.tsukuyomi-test-5xg.pages.dev/*\n  X-Robots-Tag: noindex, nofollow\n\n/tsukuyomi-release.json\n  Cache-Control: no-store\n")
+          (root / "tsukuyomi-release.json").write_text(json.dumps({"release": os.environ["SOURCE_RELEASE"]}))
+          PY
+      - name: Publish the validated frontend
+        if: steps.cloud.outputs.changed == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SOURCE_RELEASE: ${{ steps.source.outputs.release }}
+          PAGES_BRANCH: ${{ steps.cloud.outputs.branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes wrangler@4.170.0 pages deploy dist --project-name="$PAGES_PROJECT" --branch="$PAGES_BRANCH" --commit-hash="$SOURCE_RELEASE" --commit-message="Tsukuyomi frontend release"
+      - name: Verify the public release
+        env:
+          SOURCE_RELEASE: ${{ steps.source.outputs.release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            actual=$(curl --silent --show-error --fail --max-time 10 "https://tsukuyomisport.app/tsukuyomi-release.json?check=$GITHUB_RUN_ID-$attempt" | jq -r '.release // ""') || actual=""
+            if [[ "$actual" == "$SOURCE_RELEASE" ]] &&
+               curl --silent --show-error --fail --max-time 15 'https://tsukuyomisport.app/tsukuyomi-preprod/?vue=connexion' -o /dev/null; then
+              echo "Public release verified: $SOURCE_RELEASE"
+              exit 0
+            fi
+            sleep 8
+          done
+          echo 'The expected public frontend revision could not be verified.' >&2
+          exit 1
